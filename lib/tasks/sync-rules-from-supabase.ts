@@ -3,24 +3,27 @@ import { createLogger } from '@/app/indexer/utils';
 
 const logger = createLogger('sync-rules-from-supabase');
 
+// Anchor candidates. Any candidate missing from tokens_v2 is skipped below
+// to avoid FK failures on the SQLite AnchorToken relation.
 const HARDCODED_ANCHORS = [
     { tokenAddress: '0x3db05342523bd72817b09f264761a7621eeb21d0960d9676ba5ce14651b17c43', priority: 10, category: 'NATIVE' }, // SUPRA
-    { tokenAddress: '0x1_USDC', priority: 5, category: 'STABLE' }, // Example USDC
-    { tokenAddress: '0x1_USDT', priority: 5, category: 'STABLE' }, // Example USDT
 ];
 
 export async function syncAnchorTokensFromSupabaseToSqlite(network: string) {
   logger.info(`[${network}] Starting anchor token sync (V2)...`);
   
   try {
-    const tokenAddresses = HARDCODED_ANCHORS.map(at => at.tokenAddress);
+    const tokenAddresses = [...new Set(HARDCODED_ANCHORS.map(at => at.tokenAddress))];
+
+    let tokensFromSupabase: any[] = [];
 
     if (tokenAddresses.length > 0) {
       logger.info(`[${network}] Found ${tokenAddresses.length} unique tokens associated with anchor tokens. Syncing them first...`);
       
       // 1. Obtener la información completa de los tokens desde Supabase V2
-      const tokensFromSupabase = await supabaseDb.tokensV2.findMany({
-        where: { id: { in: tokenAddresses } },
+      //    (solo del network solicitado, para que luego exista la FK network+address en SQLite)
+      tokensFromSupabase = await supabaseDb.tokensV2.findMany({
+        where: { id: { in: tokenAddresses }, network },
       });
 
       // 2. Sincronizar estos tokens en la base de datos SQLite local
@@ -45,13 +48,33 @@ export async function syncAnchorTokensFromSupabaseToSqlite(network: string) {
       logger.info(`[${network}] Successfully synced ${tokensFromSupabase.length} tokens to SQLite.`);
     }
 
-    // 2. Preparar los datos para SQLite
-    const sqliteAnchorTokenData = HARDCODED_ANCHORS.map(anchor => ({
-      network: network,
-      tokenAddress: anchor.tokenAddress,
-      priority: anchor.priority,
-      category: anchor.category,
-    }));
+    // 3. Preparar los datos para SQLite, solo con anchors cuyo token exista
+    //    realmente en tokens_v2. Si no, la FK AnchorToken -> Token falla
+    //    y revierte toda la transacción.
+    const availableTokenIds = new Set(tokensFromSupabase.map((token: any) => token.id));
+    const missingAnchors = HARDCODED_ANCHORS.filter(
+      anchor => !availableTokenIds.has(anchor.tokenAddress)
+    );
+    if (missingAnchors.length > 0) {
+      logger.warn(
+        `[${network}] Skipping ${missingAnchors.length} anchor(s) missing from tokens_v2: ` +
+        missingAnchors.map(anchor => anchor.tokenAddress).join(', ')
+      );
+    }
+
+    const sqliteAnchorTokenData = HARDCODED_ANCHORS
+      .filter(anchor => availableTokenIds.has(anchor.tokenAddress))
+      .map(anchor => ({
+        network: network,
+        tokenAddress: anchor.tokenAddress,
+        priority: anchor.priority,
+        category: anchor.category,
+      }));
+
+    if (sqliteAnchorTokenData.length === 0) {
+      logger.warn(`[${network}] No valid anchor tokens found; keeping existing SQLite anchors unchanged.`);
+      return;
+    }
 
     await sqliteDb.$transaction([
       sqliteDb.anchorToken.deleteMany({ where: { network } }),
