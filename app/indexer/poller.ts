@@ -1,7 +1,8 @@
-import { fetchBlockEventsDetailed, fetchLatestBlockHeight } from './rpcClient';
+import { fetchBlockEventsDetailed, fetchLatestBlockInfo } from './rpcClient';
 import { recordEventGap } from './gapLog';
 import { RpcEvent } from './types'; // Import RpcEvent from types.ts
 import { processEvents } from './eventProcessor';
+import { isGeckoTerminalEnabled, pushGeckoTerminalBatch } from './geckoTerminalPusher';
 import { sleep, createLogger } from './utils';
 import { supabaseDb } from '@/lib/prismadb';
 
@@ -32,6 +33,8 @@ export class EventPoller {
   private isRunning: boolean = false;
   private currentBlockHeight: number = 0;
   private latestBlockHeight: number = 0;
+  private latestBlockTimestamp: number = 0;
+  private lastHeadPushTime: number = 0;
   private lastProgressSaveTime: number = 0;
   private highestProcessedBlockInInterval: number = 0;
   private lastSavedBlockHeight: number = 0;
@@ -97,7 +100,9 @@ export class EventPoller {
     this.lastProgressSaveTime = Date.now();
 
     try {
-      this.latestBlockHeight = await fetchLatestBlockHeight(this.rpcUrl);
+      const tipInfo = await fetchLatestBlockInfo(this.rpcUrl);
+      this.latestBlockHeight = tipInfo.height;
+      this.latestBlockTimestamp = tipInfo.timestamp;
       this.lastTipOkAt = Date.now();
       logger.info(`[${this.pollerId}] Initialized. Current Polling Block: ${this.currentBlockHeight}, Latest Chain Block: ${this.latestBlockHeight}`);
     } catch (error) {
@@ -348,6 +353,17 @@ export class EventPoller {
       }
       this.highestProcessedBlockInInterval = endBlock;
       this.currentBlockHeight = endBlock + 1;
+
+      if (isGeckoTerminalEnabled() && (events.length > 0 || Date.now() - this.lastHeadPushTime >= 15_000)) {
+        await pushGeckoTerminalBatch({
+          network: this.network,
+          head: {
+            blockNumber: endBlock,
+            blockTimestamp: this.latestBlockTimestamp || Math.floor(Date.now() / 1000),
+          },
+        });
+        this.lastHeadPushTime = Date.now();
+      }
     } catch (error) {
       logger.error(`[${this.pollerId}] Error processing batch ${this.currentBlockHeight}-${endBlock}:`, error instanceof Error ? error.stack : String(error));
       throw error;
@@ -357,7 +373,9 @@ export class EventPoller {
   private async updateLatestBlockHeightIfNeeded() {
     try {
       const BLOCK_DELAY = 10; // Margen de seguridad para que la API de eventos se sincronice
-      const rawLatestBlockHeight = await fetchLatestBlockHeight(this.rpcUrl);
+      const tipInfo = await fetchLatestBlockInfo(this.rpcUrl);
+      const rawLatestBlockHeight = tipInfo.height;
+      this.latestBlockTimestamp = tipInfo.timestamp;
       this.lastTipOkAt = Date.now();
       const newLatestBlockHeight = Math.max(0, rawLatestBlockHeight - BLOCK_DELAY);
 

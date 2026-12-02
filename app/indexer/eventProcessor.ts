@@ -1,6 +1,12 @@
 import { createLogger } from './utils'
 import { sqliteDb } from '@/lib/prismadb';
-import { RpcEvent } from './types';
+import {
+  RpcEvent,
+  SpikeyAmmBurnEventData,
+  SpikeyAmmMintEventData,
+  SpikeyAmmSwapEventData,
+  SyncEventData,
+} from './types';
 import { 
   handleSpikeyAmmSwapEvent,
   handleDexlynSwapEvent,
@@ -9,6 +15,12 @@ import {
 import { handleDaoEventBatch } from './daoHandlers';
 import { eventQueue } from './eventQueue';
 import { fuzzyMatch } from './utils/eventMatching';
+import {
+  GeckoTerminalIngestEvent,
+  isGeckoTerminalEnabled,
+  normalizeHex64,
+  pushGeckoTerminalBatch,
+} from './geckoTerminalPusher';
 
 const logger = createLogger('eventProcessor');
 
@@ -74,6 +86,41 @@ async function processEventsInternal(events: RpcEvent[], tx: any): Promise<boole
   // We collect them during the loop and send them in ONE batched POST at the
   // end (preserving order) instead of one HTTP round-trip per event.
   const daoBatch: RpcEvent[] = [];
+  const geckoBatch: GeckoTerminalIngestEvent[] = [];
+
+  const syncReservesByTxPair = new Map<string, { reserve0: string; reserve1: string }>();
+  const syncReservesByBlockPair = new Map<string, { reserve0: string; reserve1: string }>();
+  if (isGeckoTerminalEnabled()) {
+    for (const ev of events) {
+      if (fuzzyMatch(ev.type, `${MODULE_PATH_SPIKEY_AMM}::SyncEvent`)) {
+        const syncData = ev.data as SyncEventData;
+        if (!syncData?.pair_address) continue;
+        const normPair = normalizeHex64(syncData.pair_address);
+        const reserves = {
+          reserve0: String(syncData.reserve0 ?? '0'),
+          reserve1: String(syncData.reserve1 ?? '0'),
+        };
+        if (ev.transactionHash) {
+          syncReservesByTxPair.set(`${ev.transactionHash}:${normPair}`, reserves);
+        }
+        if (ev.blockHeight !== undefined) {
+          syncReservesByBlockPair.set(`${ev.blockHeight}:${normPair}`, reserves);
+        }
+      }
+    }
+  }
+
+  const resolveReserves = (ev: RpcEvent, normPair: string) => {
+    if (ev.transactionHash) {
+      const byTx = syncReservesByTxPair.get(`${ev.transactionHash}:${normPair}`);
+      if (byTx) return byTx;
+    }
+    if (ev.blockHeight !== undefined) {
+      const byBlock = syncReservesByBlockPair.get(`${ev.blockHeight}:${normPair}`);
+      if (byBlock) return byBlock;
+    }
+    return { reserve0: '0', reserve1: '0' };
+  };
 
   for (const event of events) {
     const currentBlockHeight = event.blockHeight !== undefined ? BigInt(event.blockHeight) : BigInt(0);
@@ -153,10 +200,76 @@ async function processEventsInternal(events: RpcEvent[], tx: any): Promise<boole
         }
 
         let handlerCreatedData = false; // Flag for current event handler
+        const hasRealTxnHash = Boolean(event.transactionHash && !currentTransactionHash.startsWith('unknown_tx_hash_'));
+        const eventTsSec = Number(event.timestamp) > 0 ? Number(event.timestamp) : Math.floor(Date.now() / 1000);
+
         if (fuzzyMatch(event.type, `${MODULE_PATH_SPIKEY_AMM}::SwapEvent`)) {
           handlerCreatedData = await handleSpikeyAmmSwapEvent(event, tx);
+          if (isGeckoTerminalEnabled() && hasRealTxnHash) {
+            const swapData = event.data as SpikeyAmmSwapEventData;
+            const normPair = normalizeHex64(swapData.pair_address);
+            const reserves = resolveReserves(event, normPair);
+            geckoBatch.push({
+              network: event.network,
+              blockNumber: Number(currentBlockHeight),
+              blockTimestamp: eventTsSec,
+              txnId: currentTransactionHash,
+              eventIndex: parseInt(currentSequenceNumber, 10) || 0,
+              eventType: 'swap',
+              pairId: normPair,
+              maker: normalizeHex64(swapData.sender || swapData.to || ''),
+              amount0In: String(swapData.amount0_in ?? '0'),
+              amount1In: String(swapData.amount1_in ?? '0'),
+              amount0Out: String(swapData.amount0_out ?? '0'),
+              amount1Out: String(swapData.amount1_out ?? '0'),
+              reserve0: reserves.reserve0,
+              reserve1: reserves.reserve1,
+            });
+          }
         } else if (fuzzyMatch(event.type, `${MODULE_PATH_SPIKEY_AMM}::SyncEvent`)) {
           handlerCreatedData = await handleSyncEvent(event, tx);
+        } else if (fuzzyMatch(event.type, `${MODULE_PATH_SPIKEY_AMM}::MintEvent`)) {
+          handlerCreatedData = true;
+          if (isGeckoTerminalEnabled() && hasRealTxnHash) {
+            const mintData = event.data as SpikeyAmmMintEventData;
+            const normPair = normalizeHex64(mintData.pair);
+            const reserves = resolveReserves(event, normPair);
+            geckoBatch.push({
+              network: event.network,
+              blockNumber: Number(currentBlockHeight),
+              blockTimestamp: eventTsSec,
+              txnId: currentTransactionHash,
+              eventIndex: parseInt(currentSequenceNumber, 10) || 0,
+              eventType: 'join',
+              pairId: normPair,
+              maker: normalizeHex64(mintData.sender || mintData.to || ''),
+              amount0In: String(mintData.amount0 ?? '0'),
+              amount1In: String(mintData.amount1 ?? '0'),
+              reserve0: reserves.reserve0,
+              reserve1: reserves.reserve1,
+            });
+          }
+        } else if (fuzzyMatch(event.type, `${MODULE_PATH_SPIKEY_AMM}::BurnEvent`)) {
+          handlerCreatedData = true;
+          if (isGeckoTerminalEnabled() && hasRealTxnHash) {
+            const burnData = event.data as SpikeyAmmBurnEventData;
+            const normPair = normalizeHex64(burnData.pair);
+            const reserves = resolveReserves(event, normPair);
+            geckoBatch.push({
+              network: event.network,
+              blockNumber: Number(currentBlockHeight),
+              blockTimestamp: eventTsSec,
+              txnId: currentTransactionHash,
+              eventIndex: parseInt(currentSequenceNumber, 10) || 0,
+              eventType: 'exit',
+              pairId: normPair,
+              maker: normalizeHex64(burnData.sender || ''),
+              amount0Out: String(burnData.amount0 ?? '0'),
+              amount1Out: String(burnData.amount1 ?? '0'),
+              reserve0: reserves.reserve0,
+              reserve1: reserves.reserve1,
+            });
+          }
         } else if (fuzzyMatch(event.type, `${MODULE_PATH_DEXLYN_AMM}::SwapEvent`)) {
           handlerCreatedData = await handleDexlynSwapEvent(event, tx);
         } else {
@@ -228,6 +341,20 @@ async function processEventsInternal(events: RpcEvent[], tx: any): Promise<boole
       await markDaoBatchFailed(daoBatch, errorMessage);
       // Do NOT throw: keep AMM processing results; the retryJob re-processes
       // the unprocessed DAO events on its next pass.
+    }
+  }
+
+  // Flush the GeckoTerminal event batch grouped by network (best-effort, non-blocking).
+  if (geckoBatch.length > 0) {
+    const byNetwork = new Map<string, GeckoTerminalIngestEvent[]>();
+    for (const item of geckoBatch) {
+      const net = item.network || 'supra-mainnet';
+      const arr = byNetwork.get(net) ?? [];
+      arr.push(item);
+      byNetwork.set(net, arr);
+    }
+    for (const [net, netEvents] of byNetwork.entries()) {
+      await pushGeckoTerminalBatch({ network: net, events: netEvents });
     }
   }
 

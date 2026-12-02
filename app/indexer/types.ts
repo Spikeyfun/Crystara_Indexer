@@ -29,6 +29,23 @@ export interface SyncEventData {
   pair_address: string;
 }
 
+export interface SpikeyAmmMintEventData {
+  pair: string;
+  sender: string;
+  to: string;
+  lp_amount: string;
+  amount0: string;
+  amount1: string;
+}
+
+export interface SpikeyAmmBurnEventData {
+  pair: string;
+  sender: string;
+  lp_amount: string;
+  amount0: string;
+  amount1: string;
+}
+
 export interface RpcEvent {
   type: string;
   guid: any;

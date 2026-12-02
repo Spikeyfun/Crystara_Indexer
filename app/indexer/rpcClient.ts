@@ -22,12 +22,25 @@ const MAX_BLOCK_RANGE = 100 // V3 is very efficient, we can safely fetch 100 blo
 const CONCURRENCY_LIMIT = 5;
 const RETRY_DELAY = 2000;
 
-export async function fetchLatestBlockHeight(rpcUrl: string): Promise<number> {
+export interface LatestBlockInfo {
+  height: number;
+  timestamp: number;
+}
+
+function normalizeSupraTimestampSec(raw: unknown): number {
+  const num = Number(raw || 0);
+  if (!Number.isFinite(num) || num <= 0) return Math.floor(Date.now() / 1000);
+  if (num > 1e15) return Math.floor(num / 1e6);
+  if (num > 1e12) return Math.floor(num / 1e3);
+  return Math.floor(num);
+}
+
+export async function fetchLatestBlockInfo(rpcUrl: string): Promise<LatestBlockInfo> {
   try {
     // Priority: Use V1 height for real-time tip (Consensus scale).
     const v1Url = rpcUrl.includes('/v1') ? rpcUrl : rpcUrl.replace(/\/rpc\/v3$/, '/rpc/v1');
     const apiUrl = `${v1Url}/block`;
-    
+
     const response = await fetch(apiUrl)
     if (!response.ok) {
       if (response.status === 429) {
@@ -36,19 +49,27 @@ export async function fetchLatestBlockHeight(rpcUrl: string): Promise<number> {
       throw new Error(`HTTP error! status: ${response.status} from ${apiUrl}`);
     }
     const data = await response.json()
-    const height = data?.header?.height || data?.height || 0;
-    
-    return Number(height);
+    const height = Number(data?.header?.height || data?.height || 0);
+    const timestamp = normalizeSupraTimestampSec(data?.header?.timestamp ?? data?.timestamp);
+
+    return { height, timestamp };
   } catch (error) {
     logger.error(`Error fetching latest block height from ${rpcUrl}:`, error)
     throw error
   }
 }
 
+export async function fetchLatestBlockHeight(rpcUrl: string): Promise<number> {
+  const info = await fetchLatestBlockInfo(rpcUrl);
+  return info.height;
+}
+
 export const EVENT_TYPES_TO_FETCH = [
   // AMM Events
   `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::SwapEvent`,
   `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::SyncEvent`,
+  `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::MintEvent`,
+  `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::BurnEvent`,
   `${DEXLYN_AMM_ADDRESS}::${DEXLYN_AMM_MODULE}::SwapEvent`,
   
   // DAO Events
@@ -101,6 +122,8 @@ export function isTargetEvent(eventType: string): boolean {
 const CRITICAL_EVENT_TYPES = new Set<string>([
   `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::SwapEvent`,
   `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::SyncEvent`,
+  `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::MintEvent`,
+  `${SPIKE_AMM_ADDRESS}::${SPIKE_AMM_MODULE}::BurnEvent`,
   `${DEXLYN_AMM_ADDRESS}::${DEXLYN_AMM_MODULE}::SwapEvent`,
 ]);
 
