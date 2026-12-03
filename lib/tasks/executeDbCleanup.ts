@@ -33,6 +33,16 @@ export async function executeDbCleanup() {
       },
     });
 
+    // EventTracking grows with every processed event. It is only needed for
+    // dedupe/retry of recent blocks, so prune old processed rows. Without this,
+    // the table (and its indexes) grows unbounded and SQLite starts timing out.
+    const deletedEventTracking = await sqliteDb.eventTracking.deleteMany({
+      where: {
+        processed: true,
+        createdAt: { lt: retentionDate },
+      },
+    });
+
     // Cleanup old 1m OHLC data
     const deletedOhlc1m = await sqliteDb.ohlcData.deleteMany({
       where: {
@@ -45,6 +55,7 @@ export async function executeDbCleanup() {
       message: 'Database cleanup successful.',
       deletedDexlynSwaps: deletedDexlynSwaps.count,
       deletedSpikeySwaps: deletedSpikeySwaps.count,
+      deletedEventTracking: deletedEventTracking.count,
       deletedOhlc1m: deletedOhlc1m.count,
     }, 'DB Cleanup Stats');
 
