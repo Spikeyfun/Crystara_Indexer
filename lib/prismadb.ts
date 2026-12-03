@@ -5,11 +5,25 @@ import { PrismaClient as PrismaClientSupabase, OhlcData } from '@/prisma/generat
 // Usado por el indexador para escritura rápida de datos crudos.
 declare global {
   var sqlite: PrismaClientSqlite | undefined;
+  var sqlitePragmasApplied: boolean | undefined;
 }
 
 const sqliteDb = globalThis.sqlite || new PrismaClientSqlite();
 if (process.env.NODE_ENV !== 'production') {
   globalThis.sqlite = sqliteDb;
+}
+
+if (!globalThis.sqlitePragmasApplied) {
+  globalThis.sqlitePragmasApplied = true;
+  (async () => {
+    try {
+      await sqliteDb.$queryRawUnsafe('PRAGMA journal_mode = WAL;');
+      await sqliteDb.$queryRawUnsafe('PRAGMA busy_timeout = 5000;');
+      await sqliteDb.$queryRawUnsafe('PRAGMA synchronous = NORMAL;');
+    } catch {
+      // Non-fatal: e.g. during build-time imports without an active SQLite file.
+    }
+  })();
 }
 
 // --- Cliente de Supabase ---
